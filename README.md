@@ -289,7 +289,9 @@ Contributions are welcome! Feel free to:
 
 ## License
 
-MIT License - feel free to use, modify, and distribute.
+GNU General Public License v3.0 (GPL-3.0), inherited from the upstream
+project. You may use, modify and distribute it under those terms; see
+[LICENSE](LICENSE).
 
 ## Acknowledgments
 
