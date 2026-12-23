@@ -208,8 +208,8 @@ def analyze():
     file.save(filepath)
     try:
         converter.check_archive(filepath)
-        filaments = converter.parse_filaments(filepath, app.config['FILAMENT_PROFILES'])
-        if not filaments:
+        info = converter.analyze(filepath, app.config['FILAMENT_PROFILES'])
+        if not info['filaments']:
             raise ConversionError('Could not find any filaments in this file')
     except ConversionError as e:
         remove_quietly(filepath)
@@ -221,44 +221,80 @@ def analyze():
 
     with _session_names_lock:
         _session_names[session_id] = sanitize_download_name(filename_stem(file.filename))
-    return jsonify({'session_id': session_id, 'filaments': filaments})
+    return jsonify({'session_id': session_id, **info})
 
 
-def _do_convert(session_id, user_colors, keep_settings: bool = True) -> tuple[dict, int]:
+OUTPUT_FORMATS = ('3mf', 'zip')
+
+
+def _output_name(session_id: str, fmt: str) -> str:
+    return f'{session_id}_U1_Ready.{fmt}'
+
+
+def _converted_path(session_id: str) -> tuple[str, str] | None:
+    """(path, format) of a session's converted file, if there is one."""
+    for fmt in OUTPUT_FORMATS:
+        path = _upload_path(_output_name(session_id, fmt))
+        if path is not None and os.path.exists(path):
+            return path, fmt
+    return None
+
+
+def _do_convert(session_id, user_colors, keep_settings: bool = True,
+                mode: str = 'combined') -> tuple[dict, int]:
     """Convert a single session's .3mf file. Returns (result_dict, http_status)."""
     if not isinstance(session_id, str) or not _SESSION_RE.fullmatch(session_id):
         return {'error': 'Invalid session ID'}, 400
+    if mode not in converter.MODES:
+        return {'error': 'Invalid export mode'}, 400
 
-    input_path  = _upload_path(f'{session_id}_input.3mf')
-    output_path = _upload_path(f'{session_id}_U1_Ready.3mf')
-    if input_path is None or output_path is None:
+    input_path   = _upload_path(f'{session_id}_input.3mf')
+    scratch_path = _upload_path(f'{session_id}_U1_Ready.tmp')
+    if input_path is None or scratch_path is None:
         return {'error': 'Internal path error'}, 500
     if not os.path.exists(input_path):
         return {'error': 'Session expired or file not found. Please re-upload.'}, 404
 
     try:
-        converter.convert(
-            input_path, output_path, user_colors,
+        result = converter.convert(
+            input_path, scratch_path, user_colors,
             profiles=app.config['FILAMENT_PROFILES'],
             templates=app.config['U1_TEMPLATES'],
             keep_settings=keep_settings,
             materials=app.config['MATERIAL_SETTINGS'],
+            mode=mode,
         )
+        fmt = result['format']
+        # Drop an earlier conversion in the other format so downloads stay unambiguous
+        for other in OUTPUT_FORMATS:
+            if other != fmt:
+                remove_quietly(_upload_path(_output_name(session_id, other)))
+        os.replace(scratch_path, _upload_path(_output_name(session_id, fmt)))
     except ConversionError as e:
+        remove_quietly(scratch_path)
         return {'error': str(e)}, 400
     except Exception as e:
+        remove_quietly(scratch_path)
         logger.error("Conversion error [%s]: %s", session_id, e, exc_info=True)
         return {'error': 'Conversion failed. Please check your file and try again.'}, 500
 
     return {
-        'download_url':  f'/download/{session_id}_U1_Ready.3mf',
-        'download_name': f'{_session_name(session_id)}-U1.3mf',
+        'download_url':  f'/download/{_output_name(session_id, fmt)}',
+        'download_name': f'{_session_name(session_id)}-U1.{fmt}',
+        'format':        fmt,
+        'plates':        result['plates'],
+        'skipped_duplicates': result['skipped_duplicates'],
     }, 200
 
 
 def _keep_settings_flag(data: dict) -> bool:
     value = data.get('keep_settings', True)
     return value if isinstance(value, bool) else True
+
+
+def _mode(data: dict):
+    """Export mode: 'combined' (default, one project) or 'separate' (one per plate)."""
+    return data.get('mode', 'combined')
 
 
 @app.route('/convert', methods=['POST'])
@@ -268,7 +304,8 @@ def convert():
         return jsonify({'error': 'Invalid JSON body'}), 400
 
     result, status = _do_convert(
-        data.get('session_id', ''), data.get('colors', {}), _keep_settings_flag(data))
+        data.get('session_id', ''), data.get('colors', {}), _keep_settings_flag(data),
+        _mode(data))
     return jsonify(result), status
 
 
@@ -285,10 +322,11 @@ def convert_batch():
         return jsonify({'error': f'At most {MAX_BATCH} files can be converted at once'}), 400
 
     keep_settings = _keep_settings_flag(data)
+    mode = _mode(data)
     results, errors = [], []
     for sid, conf in sessions.items():
         colors = conf.get('colors', {}) if isinstance(conf, dict) else {}
-        result, status = _do_convert(sid, colors, keep_settings)
+        result, status = _do_convert(sid, colors, keep_settings, mode)
         (results if status == 200 else errors).append({**result, 'session_id': sid})
 
     return jsonify({'results': results, 'errors': errors}), 200 if results else 500
@@ -329,10 +367,11 @@ def _write_bundle(bundle, session_ids: list[str]) -> int:
     written = 0
     with zipfile.ZipFile(bundle, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
         for sid in session_ids:
-            src = _upload_path(f'{sid}_U1_Ready.3mf')
-            if src is None or not os.path.exists(src):
+            found = _converted_path(sid)
+            if found is None:
                 continue
-            friendly = f'{_session_name(sid)}-U1.3mf'
+            src, fmt = found
+            friendly = f'{_session_name(sid)}-U1.{fmt}'
             if friendly in used_names:
                 used_names[friendly] += 1
                 base, ext = friendly.rsplit('.', 1)
@@ -347,13 +386,14 @@ def _write_bundle(bundle, session_ids: list[str]) -> int:
 @app.route('/download/<filename>')
 def download_file(filename: str):
     # Strict allowlist: only session-prefixed output files
-    if not re.fullmatch(r'[0-9a-f]{32}_U1_Ready\.3mf', filename):
+    match = re.fullmatch(r'([0-9a-f]{32})_U1_Ready\.(3mf|zip)', filename)
+    if not match:
         return jsonify({'error': 'Invalid filename'}), 400
     filepath = _upload_path(filename)
     if filepath is None or not os.path.exists(filepath):
         return jsonify({'error': 'File not found'}), 404
     return send_file(filepath, as_attachment=True,
-                     download_name=f'{_session_name(filename[:32])}-U1.3mf')
+                     download_name=f'{_session_name(match[1])}-U1.{match[2]}')
 
 
 if __name__ == '__main__':

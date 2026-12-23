@@ -1,12 +1,18 @@
 """Bambu Lab .3mf -> Snapmaker U1 conversion logic (no Flask dependencies).
 
-Filament numbering is never changed: slot N in the output is slot N in the
-input. Object extruder assignments (model_settings.config) and painted regions
-(3D/Objects/*.model) refer to filaments by number, so renumbering them would
-make painted areas print in the wrong colour.
+In the default "combined" mode, filament numbering is never changed: slot N in
+the output is slot N in the input. Object extruder assignments
+(model_settings.config) and painted regions (3D/Objects/*.model) refer to
+filaments by number, so renumbering them naively would make painted areas print
+in the wrong colour.
+
+For Bambu projects with a plate layout, plates.py checks the U1's four-filament
+limit per plate and can export each plate separately ("separate" mode), where
+each file's slots -- paint included -- are renumbered 1..n by plates.write_plate.
 """
 
 import copy
+import io
 import json
 import logging
 import posixpath
@@ -17,7 +23,8 @@ import xml.etree.ElementTree as ET
 
 from defusedxml.ElementTree import fromstring as safe_fromstring
 
-from utils import remove_quietly
+import plates
+from utils import ConversionError, remove_quietly
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +116,6 @@ MAX_LAYER_HEIGHT  = 0.32   # 80% of the U1's 0.4 mm nozzle
 _COLOR_RE    = re.compile(r'^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$')
 _PRINTER_RE  = re.compile(r'(key="printer_model_id"\s+value=")[^"]*(")')
 U1_MODEL_ID  = 'Snapmaker U1'
-
-
-class ConversionError(Exception):
-    """A conversion problem whose message is safe to show to the user."""
 
 
 # ---------------------------------------------------------------------------
@@ -539,11 +542,16 @@ def _is_safe_member(name: str) -> bool:
 
 def _write_archive(zin: zipfile.ZipFile, output_path: str,
                    replacements: dict[str, bytes]) -> None:
-    """Copy zin to output_path, streaming entries and swapping replaced ones."""
+    """Copy zin to output_path, streaming entries and swapping replaced ones.
+
+    Bambu G-code from sliced projects is left out: it must never reach a U1.
+    """
     with zipfile.ZipFile(output_path, 'w', compression=zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             if not _is_safe_member(item.filename):
                 logger.warning("Skipping suspicious ZIP entry: %s", item.filename)
+                continue
+            if plates.is_generated_gcode(item.filename) and item.filename not in replacements:
                 continue
             info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -558,18 +566,96 @@ def _write_archive(zin: zipfile.ZipFile, output_path: str,
                     shutil.copyfileobj(src, dst, COPY_CHUNK)
 
 
+MODES = ('combined', 'separate')
+
+# Errors from malformed plate data that the plate reader doesn't anticipate.
+_PLATE_READ_ERRORS = (ET.ParseError, ValueError, KeyError, TypeError, IndexError,
+                      RecursionError, OverflowError, zipfile.BadZipFile)
+
+
+def _plate_project(zin: zipfile.ZipFile, orig: dict,
+                   filament_count: int) -> tuple['plates.Project | None', str | None]:
+    """Return (plate analysis, None), (None, why it failed) or (None, None) if no layout.
+
+    Projects without a Bambu plate layout, or whose layout can't be analysed,
+    still convert as one whole project, as before.
+    """
+    if not plates.has_plate_layout(zin):
+        return None, None
+    try:
+        return plates.read_project(zin, orig, filament_count), None
+    except plates.PlateError as e:
+        return None, str(e)
+    except _PLATE_READ_ERRORS as e:
+        logger.warning("Plate analysis failed: %s", e)
+        return None, 'Could not read the plate layout in this file.'
+
+
+def analyze(path: str, profiles: list[dict]) -> dict:
+    """Filaments plus, for Bambu plate layouts, the slots each plate uses."""
+    filaments = parse_filaments(path, profiles)
+    result = {'filaments': filaments, 'plates': None, 'skipped_duplicates': [],
+              'plate_check': None}
+    if not filaments:
+        return result
+    with zipfile.ZipFile(path, 'r') as z:
+        orig = _read_settings(z) or {}
+        project, note = _plate_project(z, orig, len(filaments))
+    if project is not None:
+        result['plates'] = project.plan()
+        result['skipped_duplicates'] = project.skipped_duplicates
+    result['plate_check'] = note
+    return result
+
+
+def _plate_info(project, note: str | None) -> dict:
+    return {
+        'plates': project.plan() if project is not None else None,
+        'skipped_duplicates': list(project.skipped_duplicates) if project is not None else [],
+        'plate_check': note,
+    }
+
+
+def _write_separate(zin: zipfile.ZipFile, output_path: str, project, choices: list[dict],
+                    make_settings) -> str:
+    """One compact U1 project per plate, in a ZIP with a filament map if more than one."""
+    if len(project.plates) == 1:
+        p = project.plates[0]
+        plates.write_plate(zin, project, p, make_settings(p), output_path)
+        return '3mf'
+    entries = []
+    with zipfile.ZipFile(output_path, 'w', compression=zipfile.ZIP_STORED) as bundle:
+        for p in project.plates:
+            buf = io.BytesIO()
+            remap = plates.write_plate(zin, project, p, make_settings(p), buf)
+            name = plates.plate_filename(p)
+            bundle.writestr(name, buf.getvalue())
+            entries.append((name, remap))
+        bundle.writestr('Filament-map.txt', plates.filament_map(entries, choices))
+    return 'zip'
+
+
 def convert(input_path: str, output_path: str, user_colors: dict, *,
             profiles: list[dict], templates: dict[bool, dict],
             keep_settings: bool = True,
-            materials: dict[str, dict[str, str]] | None = None) -> None:
+            materials: dict[str, dict[str, str]] | None = None,
+            mode: str = 'combined') -> dict:
     """Convert a Bambu .3mf to U1 format.
 
     user_colors maps filament id -> {'color': '#RRGGBB', 'type': <U1 type>};
     filaments not listed keep their colour and get an auto-mapped type.
     materials (from load_material_settings) supplies each type's temperatures,
     fan, flow and other per-filament values.
-    Raises ConversionError for problems the user can fix.
+
+    mode 'combined' writes one project that keeps every slot. 'separate' writes
+    one project per plate with its own slots (a ZIP when there are several
+    plates). Either way each plate may use at most four filaments.
+
+    Returns {'format': '3mf' | 'zip', 'plates', 'skipped_duplicates',
+    'plate_check'}. Raises ConversionError for problems the user can fix.
     """
+    if mode not in MODES:
+        raise ConversionError('Invalid export mode')
     filaments = parse_filaments(input_path, profiles)
     if not filaments:
         raise ConversionError('Could not find any filaments in this file')
@@ -585,15 +671,35 @@ def convert(input_path: str, output_path: str, user_colors: dict, *,
             if template is None:
                 raise ConversionError('Server template missing -- please contact the administrator')
 
+            project, note = _plate_project(zin, orig, len(choices))
+            if project is not None:
+                plates.check_limit(project)
+            elif mode == 'separate' and note is not None:
+                raise ConversionError(f'Cannot export separate plates: {note}')
+
+            if mode == 'separate' and project is not None:
+                if len(project.plates) > 1:
+                    plates.check_separable(zin)
+
+                def make_settings(p):
+                    return build_settings(template, orig, [choices[s - 1] for s in p.used],
+                                          profiles, keep_settings, materials)
+
+                fmt = _write_separate(zin, output_path, project, choices, make_settings)
+                return {'format': fmt, **_plate_info(project, note)}
+
             settings = build_settings(template, orig, choices, profiles, keep_settings, materials)
-            replacements = {
-                PROJECT_SETTINGS: json.dumps(settings, indent=4, ensure_ascii=False).encode('utf-8'),
-            }
+            replacements = {}
+            if project is not None:
+                replacements.update(plates.combined_replacements(zin, project, settings))
+            replacements[PROJECT_SETTINGS] = json.dumps(
+                settings, indent=4, ensure_ascii=False).encode('utf-8')
             slice_xml = _read_text(zin, SLICE_INFO)
             if slice_xml is not None:
                 replacements[SLICE_INFO] = _rewrite_slice_info(slice_xml, choices)
 
             _write_archive(zin, output_path, replacements)
+            return {'format': '3mf', **_plate_info(project, note)}
     except BaseException:
         remove_quietly(output_path)
         raise
