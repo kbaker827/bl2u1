@@ -91,6 +91,12 @@
                 <h3 class="text-xl font-semibold mb-4 border-b border-slate-600 pb-2">U1 Filament Configuration</h3>
                 <p id="batch-status" class="hidden text-sm text-slate-400 mb-4"></p>
                 <div id="filament-list" class="space-y-3"></div>
+                <label id="separate-option" class="hidden flex items-start gap-3 mt-5 text-sm text-slate-300 cursor-pointer select-none">
+                    <input id="separate-plates" type="checkbox" class="mt-0.5 h-4 w-4 accent-cyan-500 cursor-pointer">
+                    <span>Export each plate as its own file (ZIP)
+                        <span class="block text-xs text-slate-500">One U1 project per plate, each with its own filament slots, plus a filament map. Otherwise all plates stay in one project.</span>
+                    </span>
+                </label>
                 <label class="flex items-start gap-3 mt-5 text-sm text-slate-300 cursor-pointer select-none">
                     <input id="keep-settings" type="checkbox" checked class="mt-0.5 h-4 w-4 accent-cyan-500 cursor-pointer">
                     <span>Keep my print setting changes
@@ -315,6 +321,7 @@
             } else {
                 convertIcon.className   = 'fa-solid fa-bolt';
                 convertLabel.textContent = batchFiles.length > 1 ? 'Convert All' : 'Convert and Download';
+                updatePlateControls();
             }
         }
 
@@ -384,6 +391,7 @@
                         const data = parseJson(xhr.responseText, xhr.status);
                         if (xhr.status >= 400 || !data.session_id) throw new Error(data.error || serverError(xhr.status));
                         entry.sessionId = data.session_id; entry.filaments = data.filaments; entry.status = 'ready';
+                        entry.plates = data.plates || null; entry.skipped = data.skipped_duplicates || []; entry.plateCheck = data.plate_check || null;
                     } catch (err) { entry.status = 'error'; entry.error = err.message; }
                     resolve();
                 });
@@ -439,6 +447,7 @@
                 });
             });
             btnZip.classList.toggle('hidden', batchFiles.filter(f=>f.status==='done').length < 2);
+            updatePlateControls();
         }
 
         function getStatusBadge(e) {
@@ -472,12 +481,46 @@
                 </div></div>`;
         }
 
+        // The U1 has four toolheads: each plate (not the whole project) may use up to four filaments.
+        function blockedPlates(entry) { return (entry.plates || []).filter(p => p.over_limit); }
+
+        function plateInfoHtml(entry) {
+            const parts = [];
+            const blocked = blockedPlates(entry);
+            if (blocked.length) {
+                parts.push(`<p class="bg-amber-900/60 text-amber-300 text-sm px-3 py-2 rounded"><i class="fa-solid fa-circle-exclamation mr-1"></i>More than four filaments on plate ${blocked.map(p => esc(p.number)).join(', ')}. Reduce each of these plates to four filaments in your slicer and upload again.</p>`);
+            }
+            if (entry.skipped && entry.skipped.length) {
+                parts.push(`<p class="bg-amber-900/60 text-amber-300 text-sm px-3 py-2 rounded"><i class="fa-solid fa-circle-info mr-1"></i>Left out off-plate duplicates of assigned parts (object ${entry.skipped.map(esc).join(', ')}).</p>`);
+            }
+            if (entry.plateCheck) {
+                parts.push(`<p class="text-xs text-slate-400">Per-plate check not available: ${esc(entry.plateCheck)} The file converts as one project.</p>`);
+            }
+            if (entry.plates && entry.plates.length > 1) {
+                const rows = entry.plates.map(p => {
+                    const title = p.name === `Plate ${p.number}` ? p.name : `Plate ${p.number} \u00b7 ${p.name}`;
+                    const changes = (p.changes || []).map(([h, slot]) => ` \u00b7 switch to ${esc(slot)} at ${esc(Number(h.toFixed(4)))} mm`).join('');
+                    return `<li class="${p.over_limit ? 'text-amber-300' : ''}">${esc(title)} \u2014 filaments ${p.used.map(esc).join(', ')}${changes}</li>`;
+                }).join('');
+                parts.push(`<ul class="text-xs text-slate-400 space-y-1">${rows}</ul>`);
+            }
+            return parts.join('');
+        }
+
         function renderFilamentRows(entry) {
-            return entry.filaments.map(fil => filamentRowHtml(entry, fil, true)).join('');
+            return plateInfoHtml(entry) + entry.filaments.map(fil => filamentRowHtml(entry, fil, true)).join('');
         }
 
         function renderFilamentsFlat(container, entry) {
-            container.insertAdjacentHTML('beforeend', entry.filaments.map(fil => filamentRowHtml(entry, fil, false)).join(''));
+            container.insertAdjacentHTML('beforeend', plateInfoHtml(entry) + entry.filaments.map(fil => filamentRowHtml(entry, fil, false)).join(''));
+        }
+
+        function updatePlateControls() {
+            const multi = batchFiles.some(e => e.plates && e.plates.length > 1);
+            document.getElementById('separate-option').classList.toggle('hidden', !multi);
+            if (!multi) document.getElementById('separate-plates').checked = false;
+            const single = batchFiles.length === 1;
+            btnConvert.disabled = isConverting || (single && blockedPlates(batchFiles[0]).length > 0);
         }
 
         function collectColors(sid) {
@@ -493,11 +536,12 @@
             if (isConverting) return; hideError(); setConverting(true);
             const isSingle = batchFiles.length === 1;
             const keep_settings = document.getElementById('keep-settings').checked;
+            const mode = document.getElementById('separate-plates').checked ? 'separate' : 'combined';
             try {
                 if (isSingle) {
                     const e = batchFiles[0], colors = collectColors(e.sessionId);
                     if (!Object.keys(colors).length) { showError('No filaments configured.'); setConverting(false); return; }
-                    const res = await fetch('/convert', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:e.sessionId,colors,keep_settings}) });
+                    const res = await fetch('/convert', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:e.sessionId,colors,keep_settings,mode}) });
                     const data = await readJson(res);
                     if (!res.ok || !data.download_url) throw new Error(data.error || 'Conversion failed');
                     e.status='done'; e.downloadUrl=data.download_url; e.downloadName=data.download_name;
@@ -506,7 +550,7 @@
                     const sessions = {};
                     for (const e of batchFiles) { if (e.status!=='ready') continue; e.status='converting'; sessions[e.sessionId]={colors:collectColors(e.sessionId)}; }
                     renderBatchUI();
-                    const res = await fetch('/convert-batch', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sessions,keep_settings}) });
+                    const res = await fetch('/convert-batch', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sessions,keep_settings,mode}) });
                     const data = await readJson(res);
                     if (data.error && !data.results) throw new Error(data.error);
                     for (const r of (data.results||[])) { const e=batchFiles.find(f=>f.sessionId===r.session_id); if(e){e.status='done';e.downloadUrl=r.download_url;e.downloadName=r.download_name;} }
@@ -538,6 +582,8 @@
             document.getElementById('dir-upload').value = '';
             document.getElementById('batch-status').classList.add('hidden');
             btnZip.classList.add('hidden'); hideError(); setConverting(false); batchFiles = [];
+            document.getElementById('separate-plates').checked = false;
+            document.getElementById('separate-option').classList.add('hidden');
         });
 
         // ================================================================

@@ -4,6 +4,10 @@ import os
 import re
 
 
+class ConversionError(Exception):
+    """A conversion problem whose message is safe to show to the user."""
+
+
 def safe_join(base_dir: str, filename: str) -> str | None:
     """Join filename onto base_dir, returning None if the result escapes base_dir."""
     safe_dir  = os.path.realpath(base_dir)

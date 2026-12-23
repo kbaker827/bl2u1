@@ -43,7 +43,14 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
 - Optionally keeps the print settings you changed in Bambu Studio (layer height,
   walls, infill, brim, support options); speeds and temperatures always come from the U1 profiles
 - Multi-plate projects are handled; filaments not used by any sliced plate are marked "unused"
-- Supports files with more than 4 filaments (all colors are kept)
+- The U1's four-filament limit is checked per plate, not per project: a kit with
+  six colours converts as long as no single plate needs more than four
+- Multi-plate projects can be exported as one U1 project (default, every slot kept)
+  or as a ZIP with one U1 project per plate, each with its own slots and a filament map
+- Each plate's objects are moved onto the matching U1 bed; height-based filament
+  changes and variable layer heights from Bambu Studio are rebuilt for the U1
+- Off-plate duplicates of parts that are already on a plate are left out (and listed);
+  other objects that aren't on any plate block the conversion
 - Batch conversion of multiple files, with a single ZIP download
 - Library tab to keep converted models, with title, description, tags and search
   (can be password protected)
@@ -59,10 +66,13 @@ A web-based tool to convert Bambu Lab .3mf projects to Snapmaker U1 format, pres
    once, in its original slot order; filaments that no sliced plate uses are
    dimmed and marked "unused". Filaments marked **no U1 profile** use PLA
    settings unless you pick another type
-3. Leave **Keep my print setting changes** ticked to carry over the settings you
+3. For multi-plate projects the page lists the filaments each plate uses and
+   flags any plate that needs more than four. Tick **Export each plate as its own
+   file (ZIP)** to get one project per plate instead of one combined project
+4. Leave **Keep my print setting changes** ticked to carry over the settings you
    changed in Bambu Studio, or untick it to use the plain U1 0.20mm Standard profile
-4. Click "Convert and Download" (or "Convert All", then "ZIP All" for a batch)
-5. Open the converted file in **Snapmaker Orca** for final slicing
+5. Click "Convert and Download" (or "Convert All", then "ZIP All" for a batch)
+6. Open the converted file in **Snapmaker Orca** for final slicing
 
 ## Hosting This Fork on the Web
 
@@ -200,6 +210,7 @@ GitHub Actions fails if `static/css/app.css` is out of date.
 bl2u1/
 ├── app.py                    # Flask app: upload, convert and download routes
 ├── converter.py              # Conversion logic (no Flask)
+├── plates.py                 # Per-plate filament check and per-plate export
 ├── library.py                # Library API (password check lives here)
 ├── db.py                     # SQLite storage for the Library tab
 ├── utils.py                  # Path and filename helpers
@@ -256,6 +267,21 @@ The converter performs the following transformations:
    0.4 mm nozzle). Speeds and accelerations come from the U1 print profile;
    temperatures come from the chosen filament profiles
 6. **Filament Padding**: Ensures at least 4 filaments are configured (fills empty slots with white PLA)
+7. **Prime Tower Adhesion**: Writes `filament_adhesiveness_category` for every slot
+   (padding included) from the U1 profiles. Without it Snapmaker Orca 2.4.2 can
+   silently skip tool changes on the prime tower and print paint in the wrong colour
+8. **Plates** (`plates.py`, Bambu projects with a plate layout): works out the
+   slots each plate uses from object and part filaments, painted triangles
+   (including shared external meshes), support filaments and scheduled filament
+   changes, and rejects plates that need more than four. In the combined export
+   each plate's objects move onto the matching U1 bed and slot numbers stay as
+   they are. In the separate export each plate becomes its own project whose
+   slots (paint included) are renumbered 1..n; `Filament-map.txt` in the ZIP
+   lists the mapping. Bambu's height-based tool changes are rebuilt from their
+   heights and slots (with the source layer grid, so they land on a layer);
+   other custom layer G-code is never rebuilt. Generated Bambu G-code is never
+   copied into a download. If the plate layout can't be analysed, the combined
+   export falls back to whole-project conversion and the page says so
 
 Uploads are checked before processing: archives with more than 10,000 entries or
 more than 1 GB of uncompressed data are rejected, settings files over 32 MB are
@@ -271,7 +297,11 @@ ZIP bundles are deleted as soon as they have been downloaded.
 
 ## Limitations
 
-- The U1 has 4 toolheads; files with more than 4 colors convert fine, but printing them needs filament swaps
+- The U1 has 4 toolheads, so each plate may use at most four filaments; plates
+  that need more are listed and must be edited in your slicer first. Files without
+  a Bambu plate layout aren't checked per plate and keep every slot
+- Scheduled filament changes and variable layer heights on the same plate are not supported
+- Separate-plate export refuses projects with layer-range overrides or custom layer G-code
 - Unused filaments are kept rather than removed, because removing them would mean
   renumbering the painted regions. A project with 8 filaments loaded but only 2
   used converts with all 8 (the unused ones are marked in the page)

@@ -143,6 +143,41 @@ def test_convert_pads_material_settings_beyond_four(write_3mf, profiles, templat
     assert settings['nozzle_diameter'] == templates[False]['nozzle_diameter']
 
 
+def test_convert_writes_adhesion_category_for_every_slot(write_3mf, profiles, templates,
+                                                         materials, tmp_path):
+    # Regression: the templates had no filament_adhesiveness_category, so Snapmaker
+    # Orca used one default entry and silently dropped prime tower tool changes.
+    src = write_3mf(colors=FOUR_COLORS + [RED], types=['PLA', 'ABS', 'PETG', 'TPU', 'PLA'],
+                    slice_info=None)
+    out = str(tmp_path / 'o.3mf')
+    converter.convert(src, out, {}, profiles=profiles, templates=templates, materials=materials)
+    settings = read_settings(open(out, 'rb').read())
+
+    assert settings['filament_type'] == ['PLA', 'ABS', 'PETG-HF', 'TPU', 'PLA']
+    assert settings['filament_adhesiveness_category'] == ['100', '200', '300', '600', '100']
+
+
+def test_adhesion_category_covers_padding_slots(write_3mf, profiles, templates, tmp_path):
+    src = write_3mf(colors=[RED], types=['ABS'], slice_info=None)
+
+    settings = read_settings(open(_convert(src, str(tmp_path / 'o.3mf'), profiles, templates), 'rb').read())
+
+    assert settings['filament_adhesiveness_category'] == ['200', '100', '100', '100']
+
+
+@pytest.mark.parametrize('materials, expected', [
+    ({'PLA': {'filament_adhesiveness_category': '150'}}, ['150', '600']),
+    ({'PLA': {'filament_adhesiveness_category': 'bogus'}}, ['100', '600']),
+    ({}, ['100', '600']),
+])
+def test_adhesion_category_prefers_valid_profile_value(materials, expected):
+    assert converter._adhesion_categories(['PLA', 'TPU'], materials) == expected
+
+
+def test_adhesion_category_defaults_unknown_types_to_pla():
+    assert converter._adhesion_categories(['NYLON'], {}) == ['100']
+
+
 def test_load_material_settings(materials):
     assert {'PLA', 'PETG-HF', 'ABS', 'TPU'} <= set(materials)
     assert 'nozzle_temperature' in materials['ABS']
