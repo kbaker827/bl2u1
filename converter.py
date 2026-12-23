@@ -89,6 +89,19 @@ MATERIAL_KEYS = frozenset({
     'required_nozzle_HRC', 'pellet_flow_coefficient',
 })
 
+# Prime tower adhesion category per filament slot, from Snapmaker Orca 2.4.2's
+# U1 presets. Our templates and filament_types.3mf predate this key, so Orca
+# fell back to a single default entry: it plans the prime tower with category 0
+# for the missing slots but looks up category 100 when emitting tool changes,
+# and silently skips switches it finds no block for -- painted regions then
+# print in the wrong colour. Every slot (padding included) needs an entry.
+ADHESION_KEY = 'filament_adhesiveness_category'
+U1_ADHESION_CATEGORIES = {
+    'PLA': '100', 'ABS': '200', 'PETG': '300', 'PETG-HF': '300', 'TPU': '600',
+}
+DEFAULT_ADHESION_CATEGORY = U1_ADHESION_CATEGORIES['PLA']
+_ADHESION_RE = re.compile(r'^[0-9]{1,5}$')
+
 LAYER_HEIGHT_KEYS = frozenset({'layer_height', 'initial_layer_print_height'})
 MIN_LAYER_HEIGHT  = 0.04
 MAX_LAYER_HEIGHT  = 0.32   # 80% of the U1's 0.4 mm nozzle
@@ -454,6 +467,18 @@ def _apply_materials(settings: dict, types: list[str],
         ]
 
 
+def _adhesion_categories(types: list[str],
+                         materials: dict[str, dict[str, str]]) -> list[str]:
+    """One prime tower adhesion category per slot, preferring the profile's own."""
+    categories = []
+    for t in types:
+        value = str(materials.get(t, {}).get(ADHESION_KEY, ''))
+        if not _ADHESION_RE.match(value):
+            value = U1_ADHESION_CATEGORIES.get(t, DEFAULT_ADHESION_CATEGORY)
+        categories.append(value)
+    return categories
+
+
 def build_settings(template: dict, orig: dict, choices: list[dict],
                    profiles: list[dict], keep_settings: bool,
                    materials: dict[str, dict[str, str]] | None = None) -> dict:
@@ -475,6 +500,7 @@ def build_settings(template: dict, orig: dict, choices: list[dict],
     settings['filament_colour']      = colors
     settings['filament_type']        = types
     settings['filament_settings_id'] = [profile_map.get(t, default_profile) for t in types]
+    settings[ADHESION_KEY]           = _adhesion_categories(types, materials or {})
 
     if not keep_settings:
         return settings
